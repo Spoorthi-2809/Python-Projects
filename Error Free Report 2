@@ -1,0 +1,287 @@
+from datetime import datetime
+import pandas as pd
+import imgkit
+import win32com.client as win32
+import base64
+import subprocess
+import sys
+import os
+
+flag_file = os.path.expanduser("~/.multicloud_autoinstall_done")
+
+if not os.path.exists(flag_file):
+    required = ['pandas', 'imgkit', 'pywin32', 'openpyxl']
+    for pkg in required:
+        try:
+            __import__(pkg)
+        except ImportError:
+            print(f"Installing missing package: {pkg}")
+            subprocess.check_call([sys.executable, '-m', 'pip', 'install', pkg])
+    with open(flag_file, "w") as f:
+        f.write("installed")
+
+from pathlib import Path
+base_dir = Path(__file__).parent
+
+# === File Paths ===
+excel_path = base_dir / "SharePoint_MultiCloud.csv"
+html_path = base_dir / "Closed_Tickets_Table_MultiCloud.html"
+image_path = base_dir / "Closed_Tickets_Table_MultiCloud.png"
+logo_path = base_dir / "Company Logo.JPG"
+second_image_path = base_dir / "GIDC India MultiCloud Error Free Days.JPG"
+golden_rules_path = base_dir / "Golden_Rules_MultiCloud.xlsx"
+third_image_path = base_dir / "ColorCode.JPG"
+wkhtmltoimage_path = base_dir / "wkhtmltoimage.exe"
+
+# === Step 1: Load and Prepare Data ===
+df = pd.read_csv(excel_path)
+df['ISSUE_LOGGED_DATE'] = pd.to_datetime(df['ISSUE_LOGGED_DATE'], errors='coerce')
+df = df.dropna(subset=['ISSUE_LOGGED_DATE'])
+df['Days_Since_Logged'] = (datetime.now() - df['ISSUE_LOGGED_DATE']).dt.days
+table_df = df[['TEAM', 'Days_Since_Logged']]
+
+# === Step 3: Find the (Min Days_Since_Logged) ===
+min_row = table_df.loc[table_df['Days_Since_Logged'].idxmin()]
+min_tech = min_row['TEAM']
+min_days = min_row['Days_Since_Logged']
+
+# === Step 4: Read the Golden Rules from Excel ===
+golden_rules_df = pd.read_excel(golden_rules_path, sheet_name="GoldenRules", engine='openpyxl')
+golden_rule_headers = golden_rules_df.iloc[:, 0].dropna().tolist()
+golden_rule_descriptions = golden_rules_df.iloc[:, 1].dropna().tolist()
+
+# === Step 5: Choose Today's Golden Rule ===
+today = datetime.today()
+start_index = 9
+rule_index = (start_index + (today - datetime(2025, 4, 24)).days) % len(golden_rule_headers)
+
+if rule_index < len(golden_rule_headers) and rule_index < len(golden_rule_descriptions):
+    latest_rule_header = golden_rule_headers[rule_index]
+    latest_rule_description = golden_rule_descriptions[rule_index]
+else:
+    latest_rule_header = "Golden Rule"
+    latest_rule_description = "Rule description not available."
+
+# === Step 6: Read and encode all the images as base64 ===
+with open(logo_path, "rb") as image_file:
+    logo_base64 = base64.b64encode(image_file.read()).decode('utf-8')
+
+with open(second_image_path, "rb") as second_image_file:
+    second_image_base64 = base64.b64encode(second_image_file.read()).decode('utf-8')
+
+with open(third_image_path, "rb") as third_img_file:
+    third_image_base64 = base64.b64encode(third_img_file.read()).decode('utf-8')
+
+# === Step 7: Create Tile with Color Based on Days and Custom Layout ===
+def get_tile_color(days):
+    if days <= 20:
+        return "#FFC0C0"  # Red
+    elif days <= 30:
+        return "#FFF4A8"  # Amber
+    else:
+        return "#C9F2D0"  # Green
+
+# === Step 8: Create Image-Styled Dashboard ===
+def create_tile(name, days):
+    color = get_tile_color(days)
+
+    # Header colors based on name
+    if name == "MultiCloud":
+        header_bg = "#5D2992"  # Purple
+        header_color = "white"
+    else:
+        header_bg = "#D3D3D3"  # Light grey
+        header_color = "#5D2992"  # Purple text
+        # Define number colors to match background colors but with better contrast
+    number_color_map = {
+        "#FFC0C0": "#9B0000",  # Dark Red for red background
+        "#FFF4A8": "#D79334",  # Dark Amber for amber background
+        "#C9F2D0": "#387C44",  # Dark Green for green background
+    }
+
+    number_color = number_color_map.get(color, "black")
+
+    return f"""
+    <table role="presentation" style="border: 1px solid black; width: 180px; height: 90px; box-shadow: 2px 2px 5px rgba(0,0,0,0.1); border-collapse: collapse;">
+            <tr>
+                <td style="background-color: {header_bg}; color: {header_color}; font-weight: bold; text-align: center; padding: 5px;" colspan="2">{name}</td>
+            </tr>
+            <tr>
+                <td style="background-color: {color}; font-size: 24px; color: {number_color}; text-align: center;">{days}</td>
+                <td style="text-align: center;">DAYS</td>
+            </tr>
+    </table>
+    """
+
+# Define desired layout rows with capability names (must match your CAPABILITY values)
+layout = [
+    ["MultiCloud", "MSVx", "MSV"],
+    ["HCI & MPC", "HPC Grid", "SAP"],
+    ["OCI", "BizCloud", None],
+]
+
+#Create a dict for quick lookup of days by capability
+days_dict = dict(zip(table_df['TEAM'], table_df['Days_Since_Logged']))
+if "MultiCloud" not in days_dict:
+    days_dict["MultiCloud"] = min_days  # force include VPC with its min_days
+tiles_html = '<table role="presentation" cellspacing="0" cellpadding="0" border="0" style="width: 100%;">\n'
+
+# Add MultiCloud tile
+min_tile = create_tile(f"MultiCloud", min_days)
+tiles_html = '<table role="presentation" cellspacing="0" cellpadding="0" border="0" style="width: 600px;">\n'
+
+# Render each row from the layout
+for row in layout:
+    tiles_html += '<tr>\n'
+    columns_added = 0
+
+    for capability in row:
+        if capability:
+            if capability == "BizCloud":
+                # BizCloud tile
+                days = days_dict.get(capability)
+                tile = create_tile(capability, days)
+                tiles_html += f'<td style="padding: 5px; vertical-align: top; width: 600px;">{tile}</td>\n'
+                columns_added += 1
+
+                # Image tile next to BizCloud in same row
+                image_tile_html = f"""
+                <table role="presentation" style="border: 1px solid black; width: 180px; height: 90px; box-shadow: 2px 2px 5px rgba(0,0,0,0.1); border-collapse: collapse;">
+                    <tr>
+                        <td style="padding: 0;">
+                            <img src="data:image/jpeg;base64,{third_image_base64}" style="width: 180px; height: 90px; display: block;" alt="Extra Tile Image"/>
+                        </td>
+                    </tr>
+                </table>
+                """
+                tiles_html += f'<td style="padding: 5px; vertical-align: top; width: 33%;">{image_tile_html}</td>\n'
+                columns_added += 1
+            else:
+                days = days_dict.get(capability)
+                if days is not None:
+                    tile = create_tile(capability, days)
+                    tiles_html += f'<td style="padding: 5px; vertical-align: top; width: 33%;">{tile}</td>\n'
+                    columns_added += 1
+                else:
+                    tiles_html += '<td style="padding: 5px; width: 33%;"></td>\n'
+                    columns_added += 1
+        else:
+            tiles_html += '<td style="padding: 5px; width: 33%;"></td>\n'
+            columns_added += 1
+
+    # Fill any remaining empty columns (to maintain 3 columns)
+    if columns_added < 3:
+        tiles_html += '<td style="padding: 5px; width: 33%;"></td>\n' * (3 - columns_added)
+
+    tiles_html += '</tr>\n'
+
+# === Step 9: Build Golden Rule HTML ===
+golden_rule_table_html = f"""
+<table class="golden-rule-table">
+    <tr>
+        <th style="text-align: center; background-color: #006666; color: white; padding: 10px;">
+            <b>{latest_rule_header}</b>
+        </th>
+    </tr>
+    <tr>
+        <td>{latest_rule_description}</td>
+    </tr>
+</table>
+"""
+
+# === Step 10: Create Final HTML ===
+html_content = f"""
+<html>
+<head>
+    <style>
+        body {{
+            font-family: Arial, sans-serif;
+            padding: 20px;
+            margin: 0;
+        }}
+        .container {{
+            width: 60%;
+            padding-left: 0;
+        }}
+        .logo, .second-image {{
+            text-align: left;
+            margin-bottom: 2px;
+        }}
+        .logo img {{
+            display: block;
+            width: 150px;    /* Reduce this value to shrink further */
+            height: auto;
+        }}     
+        .second-image img {{
+            width: 100%;
+            max-width: 100%;
+            height: auto;
+            display: block;
+        }}
+        .golden-rule-table {{
+            width: 100%;
+            border-collapse: collapse;
+        }}
+        .golden-rule-table th, .golden-rule-table td {{
+            border: 1px solid #000;
+            padding: 10px;
+        }}
+        .golden-rule-table th {{
+            background-color: #006666;
+            color: white;
+        }}
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div class="logo">
+            <img src="data:image/jpeg;base64,{logo_base64}" alt="Company Logo"/>
+        </div>
+        <div class="second-image">
+            <img src="data:image/jpeg;base64,{second_image_base64}" alt="Second Image"/>
+        </div>
+        {tiles_html}
+        <br><br>
+        {golden_rule_table_html}
+    </div>
+</body>
+</html>
+"""
+
+# === Step 11: Save HTML File ===
+with open(html_path, 'w', encoding='utf-8') as f:
+    f.write(html_content)
+print(f"HTML file created at: {html_path}")
+
+# === Step 12: Convert HTML to Image ===
+config = imgkit.config(wkhtmltoimage=str(wkhtmltoimage_path))
+imgkit.from_file(str(html_path), str(image_path), config=config)
+print(f"Image created from HTML at: {image_path}")
+
+# === Step 13: Send Outlook Email ===
+outlook = win32.Dispatch('outlook.application')
+mail = outlook.CreateItem(0)
+#mail.SentOnBehalfOfName = ''
+mail.To = ''
+mail.Subject = f"- {datetime.today().strftime('%d %B %Y')}."
+mail.HTMLBody = f"""
+<!DOCTYPE html>
+<html>
+<head>
+    <meta http-equiv="X-UA-Compatible" content="IE=edge">
+</head>
+        <img src="cid:TableImage">
+        <br><br>
+        <p style="color:blue;">
+            CLICK <a href="" target="_blank" style="color:inherit; text-decoration: underline;">HERE</a> TO ACCESS THE CENTRALIZED DEFECT TRACKER
+        </p>     
+        <br>
+    </body>
+</html>
+"""
+
+attachment = mail.Attachments.Add(Source=str(image_path))
+attachment.PropertyAccessor.SetProperty("http://schemas.microsoft.com/mapi/proptag/0x3712001F", "TableImage")
+
+mail.Send()
+print("Email sent.")
